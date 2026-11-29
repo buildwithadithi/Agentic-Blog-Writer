@@ -13,6 +13,8 @@ _NODE_LABELS = {
     "human_review": "Waiting for review",
     "revision": "Revising article",
     "wordpress_draft": "Creating WordPress draft",
+    "publish_approval": "Waiting for publishing decision",
+    "wordpress_publish": "Publishing WordPress post",
     "manual_intervention": "Manual intervention required",
 }
 
@@ -115,6 +117,8 @@ def render_progress_panel(
 
     if workflow_status == "paused_for_review":
         st.info("Your blog is ready for human review.")
+    elif workflow_status == "paused_for_publish":
+        st.info("Your WordPress draft is ready for a publishing decision.")
     elif workflow_status == "paused":
         st.info("The workflow is paused at an interrupt without review controls.")
     elif workflow_status == "completed":

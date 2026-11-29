@@ -120,6 +120,8 @@ def _workflow_state_response(thread_id: str, snapshot: Any) -> Dict[str, Any]:
         status = "failed"
     elif interrupts and "human_review" in interrupted_tasks:
         status = "paused_for_review"
+    elif interrupts and "publish_approval" in interrupted_tasks:
+        status = "paused_for_publish"
     elif interrupts:
         status = "interrupted"
     elif snapshot.next:
@@ -147,8 +149,11 @@ def _workflow_state_response(thread_id: str, snapshot: Any) -> Dict[str, Any]:
         "review_status": values.get("review_status", ""),
         "revision_count": values.get("revision_count", 0),
         "wordpress_post_id": values.get("wordpress_post_id"),
+        "wordpress_post_title": values.get("wordpress_post_title"),
         "wordpress_post_url": values.get("wordpress_post_url"),
         "wordpress_status": values.get("wordpress_status"),
+        "publish_decision": values.get("publish_decision"),
+        "publish_error": values.get("publish_error", ""),
         "next": list(snapshot.next),
         "interrupted_at": interrupted_tasks,
         "interrupts": [
@@ -180,8 +185,11 @@ def _initial_state(topic: str, as_of: Optional[str] = None) -> Dict[str, Any]:
         "revision_history": [],
         "final": "",
         "wordpress_post_id": None,
+        "wordpress_post_title": None,
         "wordpress_post_url": None,
         "wordpress_status": None,
+        "publish_decision": None,
+        "publish_error": "",
     }
 
 

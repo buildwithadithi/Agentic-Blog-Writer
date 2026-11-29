@@ -39,5 +39,8 @@ class State(TypedDict):
 
     # New WordPress fields
     wordpress_post_id: Optional[int]
+    wordpress_post_title: Optional[str]
     wordpress_post_url: Optional[str]
     wordpress_status: Optional[str]
+    publish_decision: Optional[str]
+    publish_error: Optional[str]

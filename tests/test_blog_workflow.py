@@ -28,7 +28,15 @@ from blog_writer.models import (
     Task,
 )
 from blog_writer import workflow
-from blog_writer.nodes import planning, research, review, router, wordpress, writing
+from blog_writer.nodes import (
+    planning,
+    publishing,
+    research,
+    review,
+    router,
+    wordpress,
+    writing,
+)
 from blog_writer.serialization import create_checkpoint_serializer
 from blog_writer.subgraphs import reducer
 
@@ -107,6 +115,9 @@ class FakeLLM:
 
 class FakeWordPressClient:
     calls = []
+    post_status = "draft"
+    publish_failures = 0
+    publish_response_lost = False
 
     async def connect(self):
         self.calls.append(("connect",))
@@ -118,9 +129,36 @@ class FakeWordPressClient:
         self.calls.append(("create_post", title, content, confirmed))
         return {
             "id": 871,
+            "title": title,
             "link": "https://example.test/draft/871",
             "status": "draft",
         }
+
+    async def get_post(self, post_id):
+        self.calls.append(("get_post", post_id))
+        post_status = type(self).post_status
+        return {
+            "id": post_id,
+            "title": "A test blog topic",
+            "link": (
+                "https://example.test/published/871"
+                if post_status == "publish"
+                else "https://example.test/draft/871"
+            ),
+            "status": post_status,
+        }
+
+    async def publish_post(self, post_id, *, confirmed=False):
+        self.calls.append(("publish_post", post_id, confirmed))
+        if type(self).publish_failures:
+            type(self).publish_failures -= 1
+            raise RuntimeError("Simulated publishing error")
+        type(self).post_status = "publish"
+        result = await self.get_post(post_id)
+        if type(self).publish_response_lost:
+            type(self).publish_response_lost = False
+            raise RuntimeError("Response lost after publishing")
+        return result
 
     async def close(self):
         self.calls.append(("close",))
@@ -152,6 +190,9 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self._cleanup_temp_dir)
 
         FakeWordPressClient.calls = []
+        FakeWordPressClient.post_status = "draft"
+        FakeWordPressClient.publish_failures = 0
+        FakeWordPressClient.publish_response_lost = False
         self.evidence = [
             EvidenceItem(
                 title="Test Source",
@@ -169,6 +210,7 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(review, "llm", self.fake_llm),
             patch.object(reducer, "llm", self.fake_llm),
             patch.object(research, "_tavily_search", self.mock_tavily),
+            patch.object(publishing, "WordPressMCPClient", FakeWordPressClient),
             patch.object(
                 reducer,
                 "_cloudflare_generate_image_bytes",
@@ -269,8 +311,19 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             graph=graph,
         )
 
-        self.assertEqual(approved["status"], "completed")
+        self.assertEqual(approved["status"], "paused")
         self.assertEqual(approved["thread_id"], "approval-thread")
+        self.assertEqual(
+            approved["interrupt"]["message"],
+            "Your WordPress draft is ready. Would you like to publish it now?",
+        )
+        self.assertEqual(approved["interrupt"]["post_id"], 871)
+        self.assertEqual(approved["interrupt"]["title"], "A test blog topic")
+        self.assertEqual(approved["interrupt"]["status"], "draft")
+        self.assertEqual(
+            approved["interrupt"]["url"],
+            "https://example.test/draft/871",
+        )
         self.assertEqual(approved["result"]["review_status"], "approved")
         self.assertEqual(approved["result"]["wordpress_post_id"], 871)
         self.assertEqual(approved["result"]["wordpress_status"], "draft")
@@ -283,7 +336,154 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(started["result"]["final"].splitlines()[0][2:], content)
         self.assertTrue(confirmed)
         self.assertIn(("close",), FakeWordPressClient.calls)
-        self.assertNotEqual(approved["result"]["wordpress_status"], "publish")
+        self.assertNotIn(
+            ("publish_post", 871, True),
+            FakeWordPressClient.calls,
+        )
+
+    async def test_keep_as_draft_finishes_without_publishing(self):
+        graph, _ = await self.start_until_review(thread_id="keep-draft-thread")
+        draft_ready = await workflow.resume_workflow(
+            "keep-draft-thread",
+            {"action": "approved"},
+            graph=graph,
+        )
+        completed = await workflow.resume_workflow(
+            "keep-draft-thread",
+            {"action": "keep_as_draft"},
+            graph=graph,
+        )
+
+        self.assertEqual(draft_ready["status"], "paused")
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["result"]["wordpress_post_id"], 871)
+        self.assertEqual(completed["result"]["wordpress_status"], "draft")
+        self.assertFalse(
+            any(call[0] == "publish_post" for call in FakeWordPressClient.calls)
+        )
+
+    async def test_publish_uses_existing_post_and_returns_published_url(self):
+        graph, _ = await self.start_until_review(thread_id="publish-thread")
+        draft_ready = await workflow.resume_workflow(
+            "publish-thread",
+            {"action": "approved"},
+            graph=graph,
+        )
+        published = await workflow.resume_workflow(
+            "publish-thread",
+            {"action": "publish"},
+            graph=graph,
+        )
+
+        self.assertEqual(draft_ready["status"], "paused")
+        self.assertEqual(published["status"], "completed")
+        self.assertEqual(published["thread_id"], "publish-thread")
+        self.assertEqual(published["result"]["wordpress_post_id"], 871)
+        self.assertEqual(published["result"]["wordpress_status"], "publish")
+        self.assertEqual(
+            published["result"]["wordpress_post_url"],
+            "https://example.test/published/871",
+        )
+        create_calls = [
+            call for call in FakeWordPressClient.calls if call[0] == "create_post"
+        ]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(create_calls[0][1], "A test blog topic")
+        self.assertTrue(create_calls[0][3])
+        self.assertIn(("publish_post", 871, True), FakeWordPressClient.calls)
+
+    async def test_publish_failure_returns_to_approval_and_retry_reuses_draft(self):
+        FakeWordPressClient.publish_failures = 1
+        graph, _ = await self.start_until_review(thread_id="publish-retry-thread")
+        await workflow.resume_workflow(
+            "publish-retry-thread",
+            {"action": "approved"},
+            graph=graph,
+        )
+        failed = await workflow.resume_workflow(
+            "publish-retry-thread",
+            {"action": "publish"},
+            graph=graph,
+        )
+
+        self.assertEqual(failed["status"], "paused")
+        self.assertEqual(failed["interrupt"]["post_id"], 871)
+        self.assertEqual(failed["interrupt"]["status"], "draft")
+        self.assertTrue(failed["interrupt"]["publish_error"])
+        self.assertEqual(
+            len([call for call in FakeWordPressClient.calls if call[0] == "create_post"]),
+            1,
+        )
+
+        completed = await workflow.resume_workflow(
+            "publish-retry-thread",
+            {"action": "publish"},
+            graph=graph,
+        )
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["result"]["wordpress_status"], "publish")
+        self.assertEqual(
+            len([call for call in FakeWordPressClient.calls if call[0] == "publish_post"]),
+            2,
+        )
+        self.assertEqual(
+            len([call for call in FakeWordPressClient.calls if call[0] == "create_post"]),
+            1,
+        )
+
+    async def test_uncertain_publish_response_is_verified_before_retry(self):
+        FakeWordPressClient.publish_response_lost = True
+        graph, _ = await self.start_until_review(thread_id="publish-uncertain-thread")
+        await workflow.resume_workflow(
+            "publish-uncertain-thread",
+            {"action": "approved"},
+            graph=graph,
+        )
+        published = await workflow.resume_workflow(
+            "publish-uncertain-thread",
+            {"action": "publish"},
+            graph=graph,
+        )
+
+        self.assertEqual(published["status"], "completed")
+        self.assertEqual(published["result"]["wordpress_status"], "publish")
+        self.assertEqual(
+            len([call for call in FakeWordPressClient.calls if call[0] == "publish_post"]),
+            1,
+        )
+
+    async def test_publish_node_rejects_missing_post_id_without_wordpress_call(self):
+        result = await publishing.wordpress_publish_node(
+            {
+                "wordpress_post_id": None,
+                "wordpress_status": "draft",
+                "wordpress_post_url": "https://example.test/draft/871",
+            }
+        )
+
+        self.assertEqual(result["wordpress_status"], "unknown")
+        self.assertTrue(result["publish_error"])
+        self.assertEqual(FakeWordPressClient.calls, [])
+
+    async def test_already_published_post_is_not_published_again(self):
+        FakeWordPressClient.post_status = "publish"
+
+        result = await publishing.wordpress_publish_node(
+            {
+                "wordpress_post_id": 871,
+                "wordpress_status": "draft",
+                "wordpress_post_url": "https://example.test/draft/871",
+            }
+        )
+
+        self.assertEqual(result["wordpress_status"], "publish")
+        self.assertEqual(
+            result["wordpress_post_url"],
+            "https://example.test/published/871",
+        )
+        self.assertFalse(
+            any(call[0] == "publish_post" for call in FakeWordPressClient.calls)
+        )
 
     async def test_scenario_d_revision_returns_to_review(self):
         graph, started = await self.start_until_review(thread_id="revision-thread")
@@ -326,13 +526,19 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             {"action": "approved"},
             graph=graph,
         )
-        self.assertEqual(approved["status"], "completed")
+        self.assertEqual(approved["status"], "paused")
         self.assertEqual(approved["result"]["final"], "# Human Edited Blog\n\nThe human wording.")
         create_call = next(call for call in FakeWordPressClient.calls if call[0] == "create_post")
         self.assertEqual(
             create_call[2],
             "<h1>Human Edited Blog</h1>\n<p>The human wording.</p>\n",
         )
+        completed = await workflow.resume_workflow(
+            "manual-edit-thread",
+            {"action": "keep_as_draft"},
+            graph=graph,
+        )
+        self.assertEqual(completed["status"], "completed")
 
     async def test_scenario_f_revision_limit_routes_to_manual_intervention(self):
         graph, _ = await self.start_until_review(thread_id="revision-limit-thread")
@@ -512,12 +718,28 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             approval_events.append,
         )
         self.assertEqual(approved["thread_id"], thread_id)
-        self.assertEqual(approved["status"], "completed")
+        self.assertEqual(approved["status"], "paused")
         self.assertEqual(approved["result"]["review_status"], "approved")
         self.assertIn(
             "wordpress_draft",
             {event["node"] for event in approval_events},
         )
+        self.assertEqual(
+            approved["interrupt"]["message"],
+            "Your WordPress draft is ready. Would you like to publish it now?",
+        )
+        self.assertIn(
+            "publish_approval",
+            {event["node"] for event in approval_events},
+        )
+
+        finished = await runtime.resume_workflow_stream(
+            thread_id,
+            {"action": "keep_as_draft"},
+            lambda event: None,
+        )
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["thread_id"], thread_id)
         await runtime.shutdown()
 
     async def test_checkpointer_initializer_contract_is_mockable(self):
@@ -684,10 +906,11 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 graph=approval_graph,
             )
 
-        self.assertEqual(approved["status"], "completed")
+        self.assertEqual(approved["status"], "paused")
         self.assertEqual(approved["result"]["review_status"], "approved")
         self.assertEqual(approved["result"]["wordpress_post_id"], 871)
         self.assertEqual(approved["result"]["wordpress_status"], "draft")
+        self.assertEqual(approved["interrupt"]["post_id"], 871)
         self.assertEqual(
             approved["result"]["final"],
             revised["result"]["final"],
@@ -786,16 +1009,48 @@ class WorkflowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             {"action": "approved"},
             graph=graph,
         )
+        self.assertEqual(approved["status"], "paused")
+        self.assertEqual(approved["interrupt"]["post_id"], 871)
+        finished = await workflow.resume_workflow(
+            thread_id,
+            {"action": "keep_as_draft"},
+            graph=graph,
+        )
         completed_state = await workflow.WorkflowRuntime.from_checkpointer(
             checkpointer,
             graph=workflow.build_workflow_graph(checkpointer),
         ).get_workflow_state(thread_id)
 
-        self.assertEqual(approved["status"], "completed")
+        self.assertEqual(finished["status"], "completed")
         self.assertEqual(completed_state["status"], "completed")
         self.assertEqual(completed_state["review_status"], "approved")
         self.assertEqual(completed_state["wordpress_post_id"], 871)
         self.assertEqual(completed_state["wordpress_status"], "draft")
+
+    async def test_get_workflow_state_restores_publish_approval_checkpoint(self):
+        thread_id = "state-read-publish-thread"
+        graph, _ = await self.start_until_review(thread_id=thread_id)
+        draft_ready = await workflow.resume_workflow(
+            thread_id,
+            {"action": "approved"},
+            graph=graph,
+        )
+
+        restored_runtime = workflow.WorkflowRuntime.from_checkpointer(
+            graph.checkpointer,
+            graph=workflow.build_workflow_graph(graph.checkpointer),
+        )
+        state = await restored_runtime.get_workflow_state(thread_id)
+
+        self.assertEqual(draft_ready["status"], "paused")
+        self.assertEqual(state["status"], "paused_for_publish")
+        self.assertEqual(state["wordpress_post_id"], 871)
+        self.assertEqual(state["wordpress_status"], "draft")
+        self.assertEqual(state["interrupted_at"], ["publish_approval"])
+        self.assertEqual(
+            state["interrupts"][0]["message"],
+            "Your WordPress draft is ready. Would you like to publish it now?",
+        )
 
     async def test_get_workflow_state_distinguishes_non_review_interrupts(self):
         class InterruptState(TypedDict):

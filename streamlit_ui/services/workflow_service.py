@@ -245,3 +245,59 @@ def submit_manual_edit(
             "edited_blog": edited_blog,
         },
     )
+
+
+def get_workflow_state(thread_id: str) -> dict[str, Any]:
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise WorkflowServiceError(
+            "The workflow ID is missing. Start the workflow again."
+        )
+    if runtime_service.get_missing_required_configuration():
+        raise WorkflowServiceError(
+            "Workflow runtime is not configured. Check the server configuration."
+        )
+
+    try:
+        state = runtime_service.get_runtime_manager().get_workflow_state(
+            thread_id
+        )
+    except Exception as exc:
+        _logger.error(
+            "Workflow state restore failed (%s).",
+            type(exc).__name__,
+        )
+        raise WorkflowServiceError(
+            "The saved workflow could not be restored. Check the workflow ID and runtime status."
+        ) from exc
+
+    if (
+        not isinstance(state, dict)
+        or state.get("thread_id") != thread_id
+        or state.get("status")
+        not in {
+            "not_found",
+            "paused_for_review",
+            "paused_for_publish",
+            "interrupted",
+            "in_progress",
+            "completed",
+            "failed",
+        }
+    ):
+        _logger.error("Workflow state restore returned an unexpected response shape.")
+        raise WorkflowServiceError(
+            "The saved workflow returned an unexpected result."
+        )
+    if state["status"] == "not_found":
+        raise WorkflowServiceError(
+            "No saved workflow was found for this workflow ID."
+        )
+    return state
+
+
+def publish_wordpress_post(thread_id: str) -> Iterator[dict[str, Any]]:
+    return _stream_review_action(thread_id, {"action": "publish"})
+
+
+def keep_wordpress_draft(thread_id: str) -> Iterator[dict[str, Any]]:
+    return _stream_review_action(thread_id, {"action": "keep_as_draft"})

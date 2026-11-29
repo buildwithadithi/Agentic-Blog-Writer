@@ -27,16 +27,42 @@ def workflow_response(
     status="paused",
     final="# Generated Blog",
     revision_count=0,
+    publish_interrupt=False,
+    wordpress_status=None,
+    publish_error="",
 ):
+    if wordpress_status is None and status == "completed":
+        wordpress_status = "draft"
     return {
         "thread_id": thread_id,
         "status": status,
         "result": {
             "final": final,
-            "wordpress_status": "draft" if status == "completed" else None,
+            "wordpress_post_id": 871 if wordpress_status else None,
+            "wordpress_post_title": "A Generated Blog" if wordpress_status else None,
+            "wordpress_post_url": (
+                "https://example.test/published/871"
+                if wordpress_status == "publish"
+                else "https://example.test/draft/871"
+                if wordpress_status == "draft"
+                else None
+            ),
+            "wordpress_status": wordpress_status,
             "revision_count": revision_count,
         },
         "interrupt": (
+            {
+                "message": (
+                    "Your WordPress draft is ready. Would you like to publish it now?"
+                ),
+                "title": "A Generated Blog",
+                "post_id": 871,
+                "status": "draft",
+                "url": "https://example.test/draft/871",
+                "publish_error": publish_error,
+            }
+            if publish_interrupt
+            else
             {
                 "message": "Review the generated blog",
                 "blog": final,
@@ -56,16 +82,28 @@ class FakeWorkflowRuntime:
         failure=None,
         resume_failure=None,
         final_content=None,
+        publish_failures=0,
+        recovered_state=None,
     ):
         self.status = status
         self.failure = failure
         self.resume_failure = resume_failure
+        self.publish_failures = publish_failures
+        self.recovered_state = recovered_state
         self.final_content = final_content or (
             "# A Generated Blog\n\nA paragraph with **formatting**."
         )
         self.started_workflows = []
         self.resumed_workflows = []
         self.shutdown_calls = 0
+
+    async def get_workflow_state(self, thread_id):
+        if self.recovered_state is None:
+            raise AssertionError("Unexpected workflow-state restore.")
+        return {
+            "thread_id": thread_id,
+            **self.recovered_state,
+        }
 
     async def start_workflow(self, topic, as_of=None, thread_id=None):
         if self.failure is not None:
@@ -153,6 +191,8 @@ class FakeWorkflowRuntime:
             "approved": "wordpress_draft",
             "revision_requested": "revision",
             "manually_edited": "human_review",
+            "publish": "wordpress_publish",
+            "keep_as_draft": "publish_approval",
         }[action]
         progress_callback(
             {
@@ -173,8 +213,36 @@ class FakeWorkflowRuntime:
         if action == "approved":
             return workflow_response(
                 thread_id,
+                status="paused",
+                final="# A Generated Blog\n\nA paragraph with **formatting**.",
+                publish_interrupt=True,
+            )
+        if action == "publish":
+            if self.publish_failures:
+                self.publish_failures -= 1
+                return workflow_response(
+                    thread_id,
+                    status="paused",
+                    final="# A Generated Blog\n\nA paragraph with **formatting**.",
+                    publish_interrupt=True,
+                    wordpress_status="draft",
+                    publish_error=(
+                        "WordPress could not confirm that publishing completed. "
+                        "Check the post status before retrying."
+                    ),
+                )
+            return workflow_response(
+                thread_id,
                 status="completed",
                 final="# A Generated Blog\n\nA paragraph with **formatting**.",
+                wordpress_status="publish",
+            )
+        if action == "keep_as_draft":
+            return workflow_response(
+                thread_id,
+                status="completed",
+                final="# A Generated Blog\n\nA paragraph with **formatting**.",
+                wordpress_status="draft",
             )
         if action == "revision_requested":
             return workflow_response(
@@ -192,6 +260,26 @@ class FakeWorkflowRuntime:
 
 
 class WorkflowServiceTests(unittest.TestCase):
+    def test_workflow_state_restore_uses_existing_thread_id(self):
+        manager = Mock()
+        manager.get_workflow_state.return_value = {
+            "thread_id": "restored-thread",
+            "status": "paused_for_publish",
+            "interrupts": [{"post_id": 871}],
+        }
+        with (
+            patch.object(
+                runtime_service,
+                "get_missing_required_configuration",
+                return_value=(),
+            ),
+            patch.object(runtime_service, "get_runtime_manager", return_value=manager),
+        ):
+            state = workflow_service.get_workflow_state("restored-thread")
+
+        self.assertEqual(state["status"], "paused_for_publish")
+        manager.get_workflow_state.assert_called_once_with("restored-thread")
+
     def test_valid_topic_uses_shared_manager_and_returns_workflow_response(self):
         manager = Mock()
         manager.start_workflow.side_effect = lambda topic, thread_id: workflow_response(
@@ -387,6 +475,31 @@ class WorkflowServiceTests(unittest.TestCase):
                         "edited_blog": "# Human edit",
                     },
                 ),
+            ],
+        )
+
+    def test_publish_decisions_resume_the_same_thread_with_exact_actions(self):
+        manager = Mock()
+        manager.stream_resume_workflow.side_effect = lambda thread_id, payload: iter(
+            [
+                {
+                    "type": "result",
+                    "response": workflow_response(thread_id, status="completed"),
+                }
+            ]
+        )
+        with (
+            patch.object(runtime_service, "get_missing_required_configuration", return_value=()),
+            patch.object(runtime_service, "get_runtime_manager", return_value=manager),
+        ):
+            list(workflow_service.publish_wordpress_post("same-thread"))
+            list(workflow_service.keep_wordpress_draft("same-thread"))
+
+        self.assertEqual(
+            manager.stream_resume_workflow.call_args_list,
+            [
+                call("same-thread", {"action": "publish"}),
+                call("same-thread", {"action": "keep_as_draft"}),
             ],
         )
 
@@ -601,12 +714,17 @@ class StreamlitWorkflowAppTests(unittest.TestCase):
         failure=None,
         resume_failure=None,
         final_content=None,
+        publish_failures=0,
+        recovered_state=None,
+        query_thread_id=None,
     ):
         runtime = FakeWorkflowRuntime(
             status=status,
             failure=failure,
             resume_failure=resume_failure,
             final_content=final_content,
+            publish_failures=publish_failures,
+            recovered_state=recovered_state,
         )
         factory_calls = []
 
@@ -635,7 +753,10 @@ class StreamlitWorkflowAppTests(unittest.TestCase):
                 return_value="disconnected",
             ),
         ):
-            app = AppTest.from_file(str(APP_FILE)).run()
+            app = AppTest.from_file(str(APP_FILE))
+            if query_thread_id:
+                app.query_params["thread_id"] = query_thread_id
+            app.run()
             self.assertFalse(app.exception)
             yield app, runtime, factory_calls, manager_provider
 
@@ -683,6 +804,45 @@ class StreamlitWorkflowAppTests(unittest.TestCase):
             self.assertEqual(len(factory_calls), 1)
             self.assertTrue(manager_provider.call_count >= 2)
 
+    def test_browser_reload_restores_publish_approval_from_saved_thread(self):
+        thread_id = "restored-publish-thread"
+        interrupt = {
+            "title": "Restored draft",
+            "post_id": 871,
+            "status": "draft",
+            "url": "https://example.test/edit/871",
+        }
+        with self._run_app_with_runtime(
+            query_thread_id=thread_id,
+            recovered_state={
+                "status": "paused_for_publish",
+                "interrupts": [interrupt],
+                "topic": "Restore the publishing decision",
+                "final": "# Restored article",
+                "revision_count": 1,
+                "review_status": "approved",
+                "wordpress_post_id": 871,
+                "wordpress_post_title": "Restored draft",
+                "wordpress_post_url": "https://example.test/edit/871",
+                "wordpress_status": "draft",
+                "publish_error": "",
+            },
+        ) as (app, runtime, _, _):
+            self.assertFalse(app.exception)
+            self.assertEqual(app.session_state["current_thread_id"], thread_id)
+            self.assertEqual(
+                app.session_state["current_workflow_status"],
+                "paused_for_publish",
+            )
+            self.assertEqual(
+                app.session_state["current_publish_interrupt"],
+                interrupt,
+            )
+            self.assertTrue(any("Restored draft" in item.value for item in app.markdown))
+            self.assertTrue(any(button.label == "Publish Now" for button in app.button))
+            self.assertTrue(any(button.label == "Keep as Draft" for button in app.button))
+            self.assertEqual(runtime.started_workflows, [])
+
     def test_list_content_blocks_are_normalized_before_review_and_session_storage(self):
         content = [
             {"type": "text", "text": "# Generated from blocks"},
@@ -706,7 +866,7 @@ class StreamlitWorkflowAppTests(unittest.TestCase):
             )
             self.assertTrue(any("Generated from blocks" in item.value for item in app.markdown))
 
-    def test_approval_resumes_the_paused_thread_and_completes(self):
+    def test_article_approval_resumes_to_publish_approval_checkpoint(self):
         with self._run_app_with_runtime() as (app, runtime, _, _):
             app.text_input[0].set_value("Review this topic")
             click_button(app, "Generate Blog")
@@ -726,16 +886,131 @@ class StreamlitWorkflowAppTests(unittest.TestCase):
                 [(thread_id, {"action": "approved"})],
             )
             self.assertEqual(app.session_state["current_thread_id"], thread_id)
-            self.assertEqual(app.session_state["current_workflow_status"], "completed")
-            self.assertTrue(
-                any("workflow is complete" in item.value for item in app.success)
+            self.assertEqual(
+                app.session_state["current_workflow_status"],
+                "paused_for_publish",
             )
             self.assertTrue(
                 any(
-                    "WordPress draft status: draft" in item.value
+                    "Your WordPress draft is ready. Would you like to publish it now?"
+                    in item.value
                     for item in app.markdown
                 )
             )
+            self.assertTrue(
+                any(button.label == "Publish Now" for button in app.button)
+            )
+            self.assertTrue(
+                any(button.label == "Keep as Draft" for button in app.button)
+            )
+
+    def test_publish_decision_resumes_same_thread_and_shows_published_url(self):
+        with self._run_app_with_runtime() as (app, runtime, _, _):
+            app.text_input[0].set_value("Publish this topic")
+            click_button(app, "Generate Blog")
+            app.run()
+            thread_id = app.session_state["current_thread_id"]
+            click_button(app, "Approve article")
+            app.run()
+
+            click_button(app, "Publish Now")
+            app.run()
+
+            self.assertFalse(app.exception)
+            self.assertEqual(
+                runtime.resumed_workflows,
+                [
+                    (thread_id, {"action": "approved"}),
+                    (thread_id, {"action": "publish"}),
+                ],
+            )
+            self.assertEqual(app.session_state["current_thread_id"], thread_id)
+            self.assertEqual(app.session_state["current_workflow_status"], "completed")
+            self.assertEqual(app.session_state["current_wordpress_status"], "publish")
+            self.assertTrue(any("WordPress post published" in item.value for item in app.success))
+            self.assertTrue(
+                any(
+                    event.get("node") == "wordpress_publish"
+                    and event.get("event") == "node_completed"
+                    for event in app.session_state["current_progress_events"]
+                )
+            )
+            self.assertTrue(
+                any(
+                    "https://example.test/published/871" in item.value
+                    for item in app.markdown
+                )
+            )
+
+    def test_keep_as_draft_finishes_without_publish_and_survives_rerun(self):
+        with self._run_app_with_runtime() as (app, runtime, _, _):
+            app.text_input[0].set_value("Keep this topic as a draft")
+            click_button(app, "Generate Blog")
+            app.run()
+            thread_id = app.session_state["current_thread_id"]
+            click_button(app, "Approve article")
+            app.run()
+
+            app.run()
+            self.assertEqual(app.session_state["current_thread_id"], thread_id)
+            self.assertEqual(
+                app.session_state["current_workflow_status"],
+                "paused_for_publish",
+            )
+            click_button(app, "Keep as Draft")
+            app.run()
+
+            self.assertEqual(
+                runtime.resumed_workflows,
+                [
+                    (thread_id, {"action": "approved"}),
+                    (thread_id, {"action": "keep_as_draft"}),
+                ],
+            )
+            self.assertEqual(app.session_state["current_workflow_status"], "completed")
+            self.assertEqual(app.session_state["current_wordpress_status"], "draft")
+
+    def test_publish_failure_keeps_checkpoint_available_for_safe_retry(self):
+        with self._run_app_with_runtime(publish_failures=1) as (
+            app,
+            runtime,
+            _,
+            _,
+        ):
+            app.text_input[0].set_value("Retry publication")
+            click_button(app, "Generate Blog")
+            app.run()
+            thread_id = app.session_state["current_thread_id"]
+            click_button(app, "Approve article")
+            app.run()
+            click_button(app, "Publish Now")
+            app.run()
+
+            self.assertEqual(
+                app.session_state["current_workflow_status"],
+                "paused_for_publish",
+            )
+            self.assertEqual(app.session_state["current_thread_id"], thread_id)
+            self.assertTrue(
+                any(
+                    "Check the post status before retrying"
+                    in item.value
+                    for item in app.warning
+                )
+            )
+            click_button(app, "Publish Now")
+            app.run()
+
+            self.assertEqual(
+                runtime.resumed_workflows,
+                [
+                    (thread_id, {"action": "approved"}),
+                    (thread_id, {"action": "publish"}),
+                    (thread_id, {"action": "publish"}),
+                ],
+            )
+            self.assertEqual(app.session_state["current_workflow_status"], "completed")
+            self.assertEqual(app.session_state["current_wordpress_status"], "publish")
 
     def test_revision_returns_to_review_with_updated_article_and_progress(self):
         with self._run_app_with_runtime() as (app, runtime, _, _):
